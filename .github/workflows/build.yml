@@ -40,6 +40,9 @@ jobs:
       - name: Export Android and Windows
         run: |
           mkdir -p out
+          export GODOT_ANDROID_KEYSTORE_DEBUG_PATH="$HOME/.android/debug.keystore"
+          export GODOT_ANDROID_KEYSTORE_DEBUG_USER=androiddebugkey
+          export GODOT_ANDROID_KEYSTORE_DEBUG_PASSWORD=android
           ./godot --headless --path . --export-debug Android "$PWD/out/Dragon-Masters.apk"
           ./godot --headless --path . --export-release "Windows Desktop" "$PWD/out/Dragon-Masters.exe"
           test -s out/Dragon-Masters.apk
