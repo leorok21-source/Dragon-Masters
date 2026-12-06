@@ -37,6 +37,9 @@ jobs:
           ! grep -E 'SCRIPT ERROR|Parse Error|Failed to load script' /tmp/import.log
           ./godot --headless --path . --quit-after 120 2>&1 | tee /tmp/start.log
           ! grep -E 'SCRIPT ERROR|Parse Error|Failed to load script' /tmp/start.log
+          ./godot --headless --path . --script res://tests/combat_smoke.gd 2>&1 | tee /tmp/combat.log
+          grep -q "COMBAT SMOKE TEST PASSED" /tmp/combat.log
+          ! grep -E 'SCRIPT ERROR|Parse Error|Failed to load script' /tmp/combat.log
       - name: Export Android and Windows
         run: |
           mkdir -p out
@@ -60,4 +63,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "prototype-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" out/Dragon-Masters.apk out/Dragon-Masters.exe --prerelease --target "$GITHUB_SHA" --title "Dragon Masters 0.1 prototype" --notes "Early combat prototype, temporary art. Android uses a temporary debug signing key; later builds may require reinstall."
+          gh release create "prototype-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" out/Dragon-Masters.apk out/Dragon-Masters.exe --prerelease --target "$GITHUB_SHA" --title "Dragon Masters 0.3 combat update" --notes "Early combat prototype, temporary art. Android uses a temporary debug signing key; later builds may require reinstall."
