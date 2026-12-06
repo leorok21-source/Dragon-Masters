@@ -32,6 +32,11 @@ var game_over = false
 var training = false
 var arcade = false
 var shake = 0.0
+var hitstop = 0.0
+var combo = 0
+var combo_time = 0.0
+var last_move = ""
+var touch_mode = false
 var hit_flash = 0.0
 var hit_pos = Vector2.ZERO
 var tone: AudioStreamPlayer
@@ -39,6 +44,7 @@ var rng = RandomNumberGenerator.new()
 
 func _ready():
 	rng.randomize()
+	touch_mode = OS.has_feature("mobile")
 	tone = AudioStreamPlayer.new()
 	add_child(tone)
 	show_menu()
@@ -96,7 +102,7 @@ func show_menu():
 	fingers.clear()
 	reset_ui()
 	label_at(ui,"DRAGON MASTERS",Vector2(82,48),64,Color("#f1d491"))
-	label_at(ui,"THE WAY OF THE WARRIOR  /  0.1",Vector2(88,130),24,Color("#b8c7bd"))
+	label_at(ui,"THE WAY OF THE WARRIOR  /  0.2",Vector2(88,130),24,Color("#b8c7bd"))
 	label_at(ui,"Fighter name",Vector2(88,200),20)
 	var edit = LineEdit.new()
 	edit.position = Vector2(88,230)
@@ -118,7 +124,7 @@ func show_menu():
 	label_at(ui,"J K / U I  ·  L block  ·  O weapon",Vector2(88,650),20,Color("#d1d7c8"))
 
 func fighter(x: float, style: int, weapon: int, outfit: int, facing: float) -> Dictionary:
-	return {"x":x,"y":FLOOR,"vy":0.0,"face":facing,"hp":100.0,"style":style,"weapon":weapon,"armed":false,"outfit":outfit,"move":0.0,"duck":false,"block":false,"attack":"","elapsed":0.0,"duration":0.0,"hit":false,"stun":0.0,"guard":100.0}
+	return {"x":x,"y":FLOOR,"vy":0.0,"face":facing,"hp":100.0,"style":style,"weapon":weapon,"armed":false,"outfit":outfit,"move":0.0,"duck":false,"block":false,"attack":"","elapsed":0.0,"duration":0.0,"hit":false,"stun":0.0,"guard":100.0,"buffer":"","buffer_time":0.0,"hit_index":0,"chain":0,"chain_time":0.0,"knock":0.0,"velocity":0.0,"stun_max":0.0}
 
 func begin(is_training: bool,is_arcade: bool):
 	training = is_training
@@ -133,6 +139,10 @@ func start_round():
 	player = fighter(400,selected_style,selected_weapon,selected_outfit,1.0)
 	enemy = fighter(880,rng.randi_range(0,3),rng.randi_range(0,5),(selected_outfit+1+round_index)%4,-1.0)
 	remaining = 90.0
+	hitstop = 0.0
+	combo = 0
+	combo_time = 0.0
+	last_move = ""
 	game_over = false
 	ai_delay = 0.5
 	held.clear()
@@ -185,6 +195,7 @@ func _input(event):
 	elif event is InputEventJoypadButton:
 		change_control(pad_action(event.button_index),event.pressed)
 	elif event is InputEventScreenTouch:
+		touch_mode = true
 		if event.pressed:
 			var action = control_at(event.position)
 			fingers[event.index] = action
@@ -215,50 +226,108 @@ func change_control(action: String, down: bool):
 	elif action in ["punch","heavy","kick","high"]:
 		attack(player,action)
 
+# duration, impact fractions, reach, total damage, forward burst, knockback, animation, name.
+const MOVES = [
+	[
+		[0.23,[0.29],122.0,8.0,105.0,19.0,"lead","Straight lead"],
+		[0.34,[0.36],135.0,15.0,115.0,33.0,"backfist","Backfist"],
+		[0.32,[0.34],149.0,12.0,95.0,35.0,"stopkick","Stop kick"],
+		[0.43,[0.42],151.0,18.0,40.0,47.0,"sidekick","High side kick"]
+	],
+	[
+		[0.39,[0.19,0.43,0.67],107.0,15.0,70.0,5.0,"chain","Chain punches"],
+		[0.30,[0.31],106.0,13.0,60.0,28.0,"palm","Palm strike"],
+		[0.24,[0.34],108.0,8.0,35.0,13.0,"lowkick","Low snap kick"],
+		[0.37,[0.39],118.0,12.0,30.0,23.0,"frontkick","Front kick"]
+	],
+	[
+		[0.31,[0.35],118.0,11.0,50.0,25.0,"reverse","Reverse punch"],
+		[0.48,[0.39],119.0,20.0,65.0,45.0,"chop","Knife hand"],
+		[0.36,[0.40],138.0,13.0,55.0,30.0,"frontkick","Front snap kick"],
+		[0.52,[0.44],150.0,20.0,35.0,44.0,"sidekick","Side kick"]
+	],
+	[
+		[0.26,[0.30],112.0,9.0,65.0,17.0,"jab","Jab"],
+		[0.40,[0.40],119.0,16.0,60.0,33.0,"hook","Hook"],
+		[0.37,[0.40],137.0,15.0,55.0,31.0,"roundkick","Round kick"],
+		[0.49,[0.44],153.0,21.0,55.0,46.0,"roundhigh","High round kick"]
+	]
+]
+func move_data(f: Dictionary) -> Array:
+	var idx = ["punch","heavy","kick","high"].find(f.attack)
+	return MOVES[int(f.style)][maxi(0,idx)]
+
 func attack(f: Dictionary, action: String):
-	if f.attack != "" or f.stun > 0.0 or f.block:
+	if f.hp<=0 or f.stun > 0.0 or f.block:
+		return
+	if f.attack != "":
+		f.buffer = action
+		f.buffer_time = 0.26
 		return
 	f.attack = action
 	f.elapsed = 0.0
-	var base = 0.32 if action == "punch" else 0.49
-	if f.style == 1 and action == "punch":
-		base = 0.24
-	elif f.style == 2:
-		base += 0.08
-	f.duration = base + (0.08 if f.armed else 0.0)
+	f.hit_index = 0
 	f.hit = false
+	f.buffer = ""
+	var data = move_data(f)
+	if f.armed:
+		var base = 0.32 if action == "punch" else 0.49
+		if f.style == 1 and action == "punch":
+			base = 0.24
+		elif f.style == 2:
+			base += 0.08
+		f.duration = base + 0.08
+	else:
+		f.duration = data[0]
+	if f == player:
+		last_move = data[7] if not f.armed else "Weapon attack"
 
 func hit(attacker: Dictionary,target: Dictionary):
+	if target.hp <= 0:
+		return
 	var kick = attacker.attack in ["kick","high"]
-	var reach = 113.0 if kick else 98.0
-	var damage = 9.0 if attacker.attack in ["punch","kick"] else 16.0
-	if attacker.style == 1 and not kick:
-		damage *= 0.85
-	if attacker.style == 2:
-		damage *= 1.15
-	if attacker.style == 3 and kick:
-		damage *= 1.2
-	if attacker.armed and not kick:
-		reach += [0.0,33.0,40.0,86.0,23.0,62.0][attacker.weapon]
-		damage *= 1.2
-	if absf(attacker.x-target.x)>reach or absf(attacker.y-target.y)>110.0:
+	var data = move_data(attacker)
+	var reach: float = data[2]
+	var damage: float = data[3]/data[1].size()
+	var push: float = data[5]
+	if attacker.armed:
+		reach = 113.0 if kick else 98.0
+		damage = 9.0 if attacker.attack in ["punch","kick"] else 16.0
+		if attacker.style == 1 and not kick:
+			damage *= 0.85
+		if attacker.style == 2:
+			damage *= 1.15
+		if attacker.style == 3 and kick:
+			damage *= 1.2
+		if not kick:
+			reach += [0.0,33.0,40.0,86.0,23.0,62.0][attacker.weapon]
+			damage *= 1.2
+		push = 12.0
+	if absf(attacker.x-target.x)>reach or absf(attacker.y-target.y)>75.0:
 		return
 	if target.duck and attacker.attack == "high":
 		return
 	var guarded = target.block and target.guard > 0.0
 	if guarded:
 		damage *= 0.18
-		target.guard = maxf(0.0,target.guard-24.0)
+		target.guard = maxf(0.0,target.guard-(12.0 if data[6]=="chain" and not attacker.armed else 24.0))
+		target.knock = attacker.face*push*2.0
 	else:
-		target.stun = 0.20 if damage<14 else 0.32
+		target.stun = 0.16 if damage<12 else 0.28
+		target.stun_max = target.stun
 		target.attack = ""
-		target.x += attacker.face*12.0
+		target.buffer = ""
+		target.knock = attacker.face*push*8.0
+		if attacker == player:
+			combo = combo+1 if combo_time>0 else 1
+			combo_time = 0.9
 	target.hp = maxf(0.0,target.hp-damage)
 	if training and target == enemy:
 		target.hp = 100.0
 	hit_pos = Vector2(target.x-attacker.face*23,target.y-120)
-	hit_flash = 0.11
-	shake = 3.0 if guarded else 6.0
+	hit_flash = 0.09
+	shake = 2.0 if guarded else (3.0 if damage<10 else 7.0)
+	hitstop = 0.025 if guarded or damage<10 else 0.05
 	play_hit(guarded)
 
 func play_hit(guarded: bool):
@@ -282,7 +351,11 @@ func step_fighter(f: Dictionary, other: Dictionary, dt: float, movement: float, 
 	f.duck = crouch and f.y>=FLOOR-1 and f.attack==""
 	f.guard = minf(100.0,f.guard+dt*(5.0 if f.block else 25.0))
 	f.move = movement if f.attack=="" and f.stun<=0.0 and not f.block and not f.duck else 0.0
-	f.x = clampf(f.x+f.move*230.0*dt,65.0,1215.0)
+	var speed: float = [310.0,255.0,225.0,275.0][f.style]
+	f.velocity = move_toward(float(f.velocity),f.move*speed,dt*2300.0)
+	f.knock = move_toward(float(f.knock),0.0,dt*1300.0)
+	f.x = clampf(f.x+(f.velocity+f.knock)*dt,65.0,1215.0)
+	f.buffer_time = maxf(0.0,f.buffer_time-dt)
 	if jump and f.y>=FLOOR-1 and f.stun<=0.0 and f.attack=="":
 		f.vy = -510.0
 	f.vy += 1450.0*dt
@@ -291,17 +364,30 @@ func step_fighter(f: Dictionary, other: Dictionary, dt: float, movement: float, 
 		f.vy = 0.0
 	if f.attack!="":
 		f.elapsed += dt
-		if not f.hit and f.elapsed>=f.duration*0.44:
-			f.hit = true
+		var data = move_data(f)
+		var impacts: Array = [0.44] if f.armed else data[1]
+		var progress = f.elapsed/f.duration
+		if not f.armed and progress<0.38 and absf(f.x-other.x)>72.0:
+			f.x = clampf(f.x+f.face*float(data[4])*dt,65.0,1215.0)
+		while f.hit_index<impacts.size() and progress>=impacts[f.hit_index]:
+			f.hit_index += 1
 			hit(f,other)
 		if f.elapsed>=f.duration:
 			f.attack = ""
+			var queued: String = f.buffer
+			f.buffer = ""
+			if f.buffer_time>0 and queued!="":
+				attack(f,queued)
 
 func _physics_process(dt):
 	clock += dt
 	queue_redraw()
 	if mode!="fight" or game_over:
 		return
+	if hitstop>0.0:
+		hitstop = maxf(0.0,hitstop-dt)
+		return
+	combo_time = maxf(0.0,combo_time-dt)
 	message_time = maxf(0.0,message_time-dt)
 	hit_flash = maxf(0.0,hit_flash-dt)
 	shake = maxf(0.0,shake-dt*40.0)
@@ -320,22 +406,31 @@ func _physics_process(dt):
 	var ai_guard = false
 	if not training:
 		ai_delay -= dt
-		if gap>105.0:
+		var ideal: float = [128.0,94.0,117.0,139.0][enemy.style]
+		if enemy.armed:
+			ideal = 125.0
+		if gap>ideal+12.0:
 			ai_move = direction
-		if player.attack!="" and gap<155.0 and sin(clock*7.0)>0.35:
+		elif gap<ideal-22.0 and sin(clock*4.0)>0.1:
+			ai_move = -direction
+		if player.attack!="" and gap<155.0 and sin(clock*7.0)>0.52:
 			ai_guard = true
 		if ai_delay<=0.0:
-			ai_delay = rng.randf_range(0.35,0.95)
-			if enemy.weapon>0 and not enemy.armed and rng.randf()<0.32:
+			ai_delay = rng.randf_range(0.14,0.46)
+			if enemy.weapon>0 and not enemy.armed and rng.randf()<0.12:
 				enemy.armed = true
-			elif gap< (155.0 if enemy.armed else 112.0):
-				attack(enemy,["punch","heavy","kick","high"][rng.randi_range(0,3)])
+			elif gap<ideal+22:
+				var choices: Array = [["punch","kick","heavy","high"],["punch","punch","heavy","kick"],["heavy","punch","kick","high"],["kick","high","heavy","punch"]][enemy.style]
+				if gap>115 and not enemy.armed:
+					attack(enemy,"kick" if rng.randf()<0.7 else "high")
+				else:
+					attack(enemy,choices[rng.randi_range(0,3)])
 	step_fighter(enemy,player,dt,ai_move,false,false,ai_guard)
-	if absf(player.x-enemy.x)<65 and absf(player.y-enemy.y)<95:
+	if absf(player.x-enemy.x)<76 and absf(player.y-enemy.y)<95:
 		var mid = (player.x+enemy.x)*0.5
 		var face = 1.0 if enemy.x>=player.x else -1.0
-		player.x = clampf(mid-face*33.0,65.0,1215.0)
-		enemy.x = clampf(mid+face*33.0,65.0,1215.0)
+		player.x = clampf(mid-face*38.0,65.0,1215.0)
+		enemy.x = clampf(mid+face*38.0,65.0,1215.0)
 	if not training and (player.hp<=0 or enemy.hp<=0 or remaining<=0):
 		finish_round()
 
@@ -401,12 +496,12 @@ func draw_fighter(f: Dictionary):
 	var pants = cloth.darkened(0.34)
 	var skin = Color("#c88e62") if f.outfit!=2 else Color("#ae7955")
 	var face: float = f.face
-	var s = sin(clock*8.0)
+	var s = sin(clock*([12.0,5.0,4.0,9.0][f.style]))
 	var walk = sin(clock*13.0)*absf(f.move)
 	var progress = 0.0 if f.attack=="" else clampf(f.elapsed/maxf(f.duration,0.001),0,1)
 	var strike = sin(progress*PI)
 	var crouch = 45.0 if f.duck else 0.0
-	var recoil = -19.0 if f.stun>0 else 0.0
+	var recoil = -24.0*float(f.stun)/maxf(0.01,f.stun_max) if f.stun>0 else 0.0
 	var ground = Vector2(f.x,FLOOR)
 	draw_set_transform(ground,0,Vector2(1,0.26))
 	draw_circle(Vector2.ZERO,57,Color(0,0,0,0.27))
@@ -435,15 +530,86 @@ func draw_fighter(f: Dictionary):
 	if f.block:
 		hand = shoulder+Vector2(25,-28)
 		hand2 = shoulder+Vector2(15,-13)
-	if f.attack in ["punch","heavy"]:
+	if f.armed and f.attack in ["punch","heavy"]:
 		hand = hand.lerp(shoulder+Vector2(104.0 if not f.armed else 85.0,4 if f.attack=="punch" else -17),strike)
 		elbow = elbow.lerp(shoulder+Vector2(52,12),strike)
 		hand2 = hand2.lerp(shoulder+Vector2(-4,30),strike)
-	elif f.attack in ["kick","high"]:
+	elif f.armed and f.attack in ["kick","high"]:
 		frontknee = frontknee.lerp(hip+Vector2(48,-10 if f.attack=="kick" else -38),strike)
 		frontfoot = frontfoot.lerp(hip+Vector2(117,2 if f.attack=="kick" else -75),strike)
 		shoulder.x -= strike*16
 		head.x -= strike*16
+	if not f.armed:
+		match int(f.style):
+			0:
+				frontfoot.x += 15
+				backfoot.x -= 10
+				hand += Vector2(8,s*4)
+				hand2 += Vector2(-8,-8)
+			1:
+				frontfoot.x -= 12
+				backfoot.x += 10
+				elbow = shoulder+Vector2(18,38)
+				elbow2 = shoulder+Vector2(2,38)
+				hand = shoulder+Vector2(52,16)
+				hand2 = shoulder+Vector2(30,19)
+			2:
+				frontfoot.x += 17
+				backfoot.x -= 18
+				hand2 = shoulder+Vector2(-10,64)
+			3:
+				hand += Vector2(-4,-6)
+				hand2 += Vector2(-3,-7)
+		if f.attack!="":
+			var anim: String = move_data(f)[6]
+			var snap = pow(sin(progress*PI),0.65)
+			var a = snap
+			match anim:
+				"chain":
+					var phase = progress*3.0
+					var pulse = sin(fmod(phase,1.0)*PI)
+					if int(phase)%2==0:
+						hand = hand.lerp(shoulder+Vector2(94,11),pulse)
+						elbow = elbow.lerp(shoulder+Vector2(56,16),pulse)
+					else:
+						hand2 = hand2.lerp(shoulder+Vector2(84,13),pulse)
+						elbow2 = elbow2.lerp(shoulder+Vector2(47,16),pulse)
+				"lead","jab":
+					hand = hand.lerp(shoulder+Vector2(106,-3),a)
+					elbow = elbow.lerp(shoulder+Vector2(59,2),a)
+					hand2 += Vector2(0,-13)*a
+				"backfist","hook":
+					var swing = sin(progress*TAU)
+					hand2 = hand2.lerp(shoulder+Vector2(85,-19+swing*27),a)
+					elbow2 = elbow2.lerp(shoulder+Vector2(39,5+swing*20),a)
+					hand += Vector2(-24,-10)*a
+				"palm":
+					hand = hand.lerp(shoulder+Vector2(94,19),a)
+					elbow = elbow.lerp(shoulder+Vector2(52,27),a)
+					hand2 += Vector2(10,-13)*a
+				"reverse":
+					hand2 = hand2.lerp(shoulder+Vector2(90,17),a)
+					elbow2 = elbow2.lerp(shoulder+Vector2(45,21),a)
+					hand += Vector2(-48,47)*a
+				"chop":
+					hand = hand.lerp(shoulder+Vector2(92,-15+cos(progress*PI)*40),a)
+					elbow = elbow.lerp(shoulder+Vector2(53,-13),a)
+				"stopkick","lowkick","frontkick","sidekick","roundkick","roundhigh":
+					var level: float = {"stopkick":16.0,"lowkick":42.0,"frontkick":-19.0,"sidekick":-85.0,"roundkick":-31.0,"roundhigh":-90.0}[anim]
+					var chamber = sin(progress*PI)
+					var extension = pow(chamber,1.5)
+					frontknee = frontknee.lerp(hip+Vector2(49,level*0.55),chamber)
+					frontfoot = frontfoot.lerp(hip+Vector2(125 if anim!="lowkick" else 100,level),extension)
+					if anim in ["roundkick","roundhigh"]:
+						backfoot.x -= 14*a
+						hand2 += Vector2(-28,35)*a
+					else:
+						hand2 += Vector2(-15,8)*a
+					shoulder.x -= a*18
+					head.x -= a*18
+		if f.block:
+			hand = shoulder+Vector2(25,-28)
+			hand2 = shoulder+Vector2(15,-13)
 	if f.hp<=0:
 		draw_set_transform(Vector2(f.x,f.y-16),-face*1.36,Vector2(face,1))
 	limb(hip+Vector2(-10,0),backknee,30,pants.darkened(0.15))
@@ -519,7 +685,15 @@ func _draw():
 	text_at(Vector2(38,92),player_name+"  /  "+STYLES[player.style],22)
 	text_at(Vector2(782,92),"Rival "+str(round_index)+"  /  "+STYLES[enemy.style],22)
 	centered(Vector2(640,78),"∞" if training else str(ceili(remaining)),49,Color("#f1d491"))
+	if not touch_mode:
+		text_at(Vector2(38,685),"ARROWS / WASD   J K U I   L BLOCK   O WEAPON",19,Color("#e2d5b8"))
+	if combo_time>0 and combo>1:
+		centered(Vector2(640,191),str(combo)+" HIT COMBO",32,Color("#f5d58b"))
+	if player.attack!="" and last_move!="":
+		centered(Vector2(640,230),last_move,24,Color("#f5d58b"))
 	for item in CONTROLS:
+		if not touch_mode:
+			break
 		var rect: Rect2 = item[1]
 		var active = held.get(item[0],false)
 		draw_rect(rect,Color(0.12,0.22,0.22,0.85) if active else Color(0.04,0.08,0.09,0.57))
