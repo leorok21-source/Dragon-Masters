@@ -1,0 +1,60 @@
+name: Build Dragon Masters
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Godot and Android SDK
+        run: |
+          set -eu
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | sort -V | tail -1)
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" 'platforms;android-35' 'build-tools;35.0.0' 'platform-tools'
+          wget -q https://github.com/godotengine/godot/releases/download/4.4.1-stable/Godot_v4.4.1-stable_linux.x86_64.zip
+          unzip -q Godot_v4.4.1-stable_linux.x86_64.zip
+          mv Godot_v4.4.1-stable_linux.x86_64 godot
+          wget -q https://github.com/godotengine/godot/releases/download/4.4.1-stable/Godot_v4.4.1-stable_export_templates.tpz
+          unzip -q Godot_v4.4.1-stable_export_templates.tpz
+          mkdir -p ~/.local/share/godot/export_templates ~/.config/godot ~/.android
+          mv templates ~/.local/share/godot/export_templates/4.4.1.stable
+          keytool -genkeypair -v -keystore "$HOME/.android/debug.keystore" -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname 'CN=Android Debug,O=Android,C=US'
+          printf '[gd_resource type="EditorSettings" format=3]\n[resource]\nexport/android/android_sdk_path = "%s"\nexport/android/java_sdk_path = "%s"\nexport/android/debug_keystore = "%s"\nexport/android/debug_keystore_user = "androiddebugkey"\nexport/android/debug_keystore_pass = "android"\n' "$ANDROID_HOME" "$JAVA_HOME" "$HOME/.android/debug.keystore" > ~/.config/godot/editor_settings-4.4.tres
+      - name: Validate project
+        run: |
+          set -euo pipefail
+          ./godot --headless --editor --import --path . 2>&1 | tee /tmp/import.log
+          ! grep -E 'SCRIPT ERROR|Parse Error|Failed to load script' /tmp/import.log
+          ./godot --headless --path . --quit-after 120 2>&1 | tee /tmp/start.log
+          ! grep -E 'SCRIPT ERROR|Parse Error|Failed to load script' /tmp/start.log
+      - name: Export Android and Windows
+        run: |
+          mkdir -p out
+          ./godot --headless --path . --export-debug Android "$PWD/out/Dragon-Masters.apk"
+          ./godot --headless --path . --export-release "Windows Desktop" "$PWD/out/Dragon-Masters.exe"
+          test -s out/Dragon-Masters.apk
+          test -s out/Dragon-Masters.exe
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify out/Dragon-Masters.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Dragon-Masters-Android
+          path: out/Dragon-Masters.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Dragon-Masters-Windows
+          path: out/Dragon-Masters.exe
+      - name: Publish prototype
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "prototype-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" out/Dragon-Masters.apk out/Dragon-Masters.exe --prerelease --target "$GITHUB_SHA" --title "Dragon Masters 0.1 prototype" --notes "Early combat prototype, temporary art. Android uses a temporary debug signing key; later builds may require reinstall."
