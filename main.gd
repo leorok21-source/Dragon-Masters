@@ -2,7 +2,22 @@ extends Node2D
 
 const STYLES = ["Jeet Kune Do","Wing Chun","Karate","Kickboxing"]
 const WEAPONS = ["Unarmed","Nunchaku","Double nunchaku","Staff","Tonfa","Sword"]
-const OUTFITS = [Color("#d8ad40"),Color("#9b393a"),Color("#426879"),Color("#ded0b0")]
+const OUTFITS = [Color("#f1bf43"),Color("#c24a48"),Color("#649eb1"),Color("#f3e6c7")]
+const RIG = {
+	"thigh":preload("res://art/thigh.svg"),
+	"shin":preload("res://art/shin.svg"),
+	"shoe":preload("res://art/shoe.svg"),
+	"sleeve":preload("res://art/sleeve.svg"),
+	"forearm":preload("res://art/forearm.svg"),
+	"fist":preload("res://art/fist.svg"),
+	"jacket":preload("res://art/jacket.svg"),
+	"gi":preload("res://art/gi.svg"),
+	"neck":preload("res://art/neck.svg"),
+	"head_0":preload("res://art/head_0.svg"),
+	"head_1":preload("res://art/head_1.svg"),
+	"head_2":preload("res://art/head_2.svg"),
+	"head_3":preload("res://art/head_3.svg")
+}
 const FLOOR = 535.0
 const ATTACKS = ["punch","high_punch","heavy","kick","high","heavy_kick"]
 const HAND_ATTACKS = ["punch","high_punch","heavy"]
@@ -39,6 +54,10 @@ var hitstop = 0.0
 var combo = 0
 var combo_time = 0.0
 var last_move = ""
+var damage_total = 0.0
+var combo_moves: Array = []
+var last_sequence: Array = []
+var pose_cache: Dictionary = {}
 var touch_mode = false
 var hit_flash = 0.0
 var hit_pos = Vector2.ZERO
@@ -105,7 +124,7 @@ func show_menu():
 	fingers.clear()
 	reset_ui()
 	label_at(ui,"DRAGON MASTERS",Vector2(82,48),64,Color("#f1d491"))
-	label_at(ui,"THE WAY OF THE WARRIOR  /  0.3",Vector2(88,130),24,Color("#b8c7bd"))
+	label_at(ui,"THE WAY OF THE WARRIOR  /  0.4",Vector2(88,130),24,Color("#b8c7bd"))
 	label_at(ui,"Fighter name",Vector2(88,200),20)
 	var edit = LineEdit.new()
 	edit.position = Vector2(88,230)
@@ -127,7 +146,7 @@ func show_menu():
 	label_at(ui,"T G B / Y H N  ·  TAB weapon  ·  Back guard",Vector2(88,650),20,Color("#d1d7c8"))
 
 func fighter(x: float, style: int, weapon: int, outfit: int, facing: float) -> Dictionary:
-	return {"x":x,"y":FLOOR,"vy":0.0,"face":facing,"hp":100.0,"style":style,"weapon":weapon,"armed":false,"outfit":outfit,"move":0.0,"duck":false,"block":false,"attack":"","elapsed":0.0,"duration":0.0,"hit":false,"stun":0.0,"guard":100.0,"buffer":"","buffer_time":0.0,"hit_index":0,"chain":0,"chain_time":0.0,"knock":0.0,"velocity":0.0,"stun_max":0.0,"queue":[],"queue_time":0.0,"counter_window":0.0,"counter":false,"guard_held":false,"weapon_pending":false,"connected":false}
+	return {"x":x,"y":FLOOR,"vy":0.0,"face":facing,"hp":100.0,"style":style,"weapon":weapon,"armed":false,"outfit":outfit,"move":0.0,"duck":false,"block":false,"attack":"","elapsed":0.0,"duration":0.0,"hit":false,"stun":0.0,"guard":100.0,"buffer":"","buffer_time":0.0,"hit_index":0,"chain":0,"chain_time":0.0,"knock":0.0,"velocity":0.0,"stun_max":0.0,"queue":[],"queue_time":0.0,"counter_window":0.0,"counter":false,"guard_held":false,"weapon_pending":false,"connected":false,"linked":false,"attack_serial":0,"last_impact":0.0}
 
 func begin(is_training: bool,is_arcade: bool):
 	training = is_training
@@ -146,6 +165,10 @@ func start_round():
 	combo = 0
 	combo_time = 0.0
 	last_move = ""
+	damage_total = 0.0
+	combo_moves.clear()
+	last_sequence.clear()
+	pose_cache.clear()
 	game_over = false
 	ai_delay = 0.5
 	held.clear()
@@ -295,23 +318,26 @@ func move_data(f: Dictionary) -> Array:
 	return MOVES[style][maxi(0,idx)]
 
 func attack(f: Dictionary, action: String):
-	if f.hp<=0 or f.stun>0.0 or not action in ATTACKS:
+	if f.hp<=0 or not action in ATTACKS:
 		return
-	if f.attack!="":
-		if f.queue.size()<4:
+	if f.attack!="" or f.stun>0.0:
+		if f.queue.size()<5:
 			f.queue.append(action)
-			f.queue_time = 1.2
+			f.queue_time = 2.5
 		return
+	f.linked = f.chain_time>0.0
+	f.attack_serial += 1
 	f.attack = action
 	f.elapsed = 0.0
 	f.hit_index = 0
 	f.hit = false
+	f.last_impact = 0.0
 	f.connected = false
 	f.counter = f.counter_window>0.0
 	if f.counter:
 		f.counter_window = 0.0
 	var data = move_data(f)
-	f.duration = float(data[0])*(0.85 if f.counter else 1.0)
+	f.duration = float(data[0])*(0.80 if f.linked else (0.85 if f.counter else 1.0))
 	if f == player:
 		last_move = ("COUNTER · " if f.counter else "")+str(data[7])
 
@@ -325,28 +351,47 @@ func hit(attacker: Dictionary,target: Dictionary):
 	if attacker.counter:
 		damage *= 1.25
 		push *= 1.2
+	if attacker.linked and target.stun>0 and absf(attacker.x-target.x)<=reach+25.0:
+		reach += 25.0
 	if absf(attacker.x-target.x)>reach or absf(attacker.y-target.y)>75.0:
 		return
 	if target.duck and attacker.attack in HIGH_ATTACKS:
 		return
 	var guarded = target.block and target.guard > 0.0
-	attacker.connected = true
 	if guarded:
 		damage *= 0.08
 		target.guard = maxf(0.0,target.guard-(10.0 if data[1].size()>1 else 20.0))
 		target.counter_window = 0.65
-		target.knock = attacker.face*push*1.5
+		target.knock = attacker.face*minf(45.0,push*1.5)
+		attacker.chain_time = 0.0
 	else:
-		target.stun = 0.19 if damage<12 else 0.32
+		attacker.connected = true
+		attacker.last_impact = attacker.elapsed
+		attacker.chain = attacker.chain+1 if attacker.chain_time>0.0 else 1
+		attacker.chain_time = 0.82
+		damage *= maxf(0.55,1.0-0.045*(attacker.chain-1))
+		# Keep the defender in hitstun through the next linked attack, not just the current punch.
+		target.stun = 0.43 if attacker.queue.is_empty() else 0.55
 		target.stun_max = target.stun
 		target.attack = ""
 		target.buffer = ""
 		target.queue.clear()
 		target.counter_window = 0.0
-		target.knock = attacker.face*push*8.0
+		target.chain_time = 0.0
+		target.velocity = 0.0
+		var finisher = attacker.attack in ["heavy","heavy_kick"] and attacker.queue.is_empty()
+		target.knock = attacker.face*(minf(180.0,push*3.5) if finisher else minf(42.0,push*1.5))
 		if attacker == player:
-			combo = combo+1 if combo_time>0 else 1
-			combo_time = 0.9
+			if combo_time<=0.0:
+				combo = 0
+				combo_moves.clear()
+				damage_total = 0.0
+			combo += 1
+			combo_time = 1.15
+			damage_total += damage
+			if attacker.hit_index==1:
+				combo_moves.append(attacker.attack)
+				last_sequence = combo_moves.duplicate()
 	target.hp = maxf(0.0,target.hp-damage)
 	if training and target == enemy:
 		target.hp = 100.0
@@ -373,6 +418,7 @@ func play_hit(guarded: bool):
 func step_fighter(f: Dictionary, other: Dictionary, dt: float, movement: float, jump: bool, crouch: bool, guard: bool):
 	f.face = 1.0 if other.x>=f.x else -1.0
 	f.stun = maxf(0.0,f.stun-dt)
+	f.chain_time = maxf(0.0,f.chain_time-dt)
 	f.guard_held = guard
 	f.counter_window = maxf(0.0,f.counter_window-dt)
 	# Attack out of guard; protect only during the initial wind-up, not the active strike.
@@ -387,9 +433,13 @@ func step_fighter(f: Dictionary, other: Dictionary, dt: float, movement: float, 
 	f.queue_time = maxf(0.0,f.queue_time-dt)
 	if f.queue_time<=0.0:
 		f.queue.clear()
-	if f.attack=="" and f.stun<=0.0 and f.weapon_pending:
-		f.armed = not f.armed
-		f.weapon_pending = false
+	if f.attack=="" and f.stun<=0.0:
+		if f.weapon_pending:
+			f.armed = not f.armed
+			f.weapon_pending = false
+		if not f.queue.is_empty():
+			var next_attack: String = f.queue.pop_front()
+			attack(f,next_attack)
 	if jump and f.y>=FLOOR-1 and f.stun<=0.0 and f.attack=="":
 		f.vy = -510.0
 	f.vy += 1450.0*dt
@@ -401,13 +451,17 @@ func step_fighter(f: Dictionary, other: Dictionary, dt: float, movement: float, 
 		var data = move_data(f)
 		var impacts: Array = data[1]
 		var progress = f.elapsed/f.duration
-		if progress<0.38 and absf(f.x-other.x)>72.0:
-			f.x = clampf(f.x+f.face*float(data[4])*dt,65.0,1215.0)
+		if progress<0.45 and absf(f.x-other.x)>82.0:
+			var burst: float = data[4]
+			if f.linked and other.stun>0.0 and absf(f.x-other.x)<float(data[2])+110.0:
+				burst = maxf(burst,720.0)
+			var advance = minf(burst*dt, maxf(0.0,absf(f.x-other.x)-82.0))
+			f.x = clampf(f.x+f.face*advance,65.0,1215.0)
 		while f.hit_index<impacts.size() and progress>=impacts[f.hit_index]:
 			f.hit_index += 1
 			hit(f,other)
-		var cancel_at = 0.79 if f.connected else 1.0
-		if f.elapsed>=f.duration or (not f.queue.is_empty() and progress>=cancel_at and f.hit_index>=impacts.size()):
+		var can_link = f.connected and f.hit_index>=impacts.size() and f.elapsed>=f.last_impact+0.055
+		if f.elapsed>=f.duration or (not f.queue.is_empty() and can_link):
 			f.attack = ""
 			f.counter = false
 			if f.weapon_pending:
@@ -415,6 +469,7 @@ func step_fighter(f: Dictionary, other: Dictionary, dt: float, movement: float, 
 				f.weapon_pending = false
 			if not f.queue.is_empty():
 				var queued: String = f.queue.pop_front()
+				f.queue_time = 2.5
 				attack(f,queued)
 
 func _physics_process(dt):
@@ -426,6 +481,8 @@ func _physics_process(dt):
 		hitstop = maxf(0.0,hitstop-dt)
 		return
 	combo_time = maxf(0.0,combo_time-dt)
+	if combo_time<=0.0:
+		combo = 0
 	message_time = maxf(0.0,message_time-dt)
 	hit_flash = maxf(0.0,hit_flash-dt)
 	shake = maxf(0.0,shake-dt*40.0)
@@ -458,7 +515,7 @@ func _physics_process(dt):
 			ai_guard = true
 		if ai_delay<=0.0:
 			ai_delay = rng.randf_range(0.14,0.46)
-			if enemy.weapon>0 and not enemy.armed and rng.randf()<0.12:
+			if enemy.weapon>0 and not enemy.armed and enemy.attack=="" and enemy.stun<=0.0 and rng.randf()<0.12:
 				enemy.armed = true
 			elif gap<ideal+22:
 				var choices: Array = [["punch","kick","high_punch","heavy","high","heavy_kick"],["punch","punch","high_punch","heavy","kick","high"],["heavy","punch","high_punch","kick","high","heavy_kick"],["kick","high","heavy_kick","heavy","punch","high_punch"]][enemy.style]
@@ -467,11 +524,11 @@ func _physics_process(dt):
 				else:
 					attack(enemy,choices[rng.randi_range(0,choices.size()-1)])
 	step_fighter(enemy,player,dt,ai_move,false,false,ai_guard)
-	if absf(player.x-enemy.x)<76 and absf(player.y-enemy.y)<95:
+	if absf(player.x-enemy.x)<82 and absf(player.y-enemy.y)<95:
 		var mid = (player.x+enemy.x)*0.5
 		var face = 1.0 if enemy.x>=player.x else -1.0
-		player.x = clampf(mid-face*38.0,65.0,1215.0)
-		enemy.x = clampf(mid+face*38.0,65.0,1215.0)
+		player.x = clampf(mid-face*41.0,65.0,1215.0)
+		enemy.x = clampf(mid+face*41.0,65.0,1215.0)
 	if not training and (player.hp<=0 or enemy.hp<=0 or remaining<=0):
 		finish_round()
 
@@ -541,6 +598,9 @@ func draw_fighter(f: Dictionary):
 	var walk = sin(clock*13.0)*absf(f.move)
 	var progress = 0.0 if f.attack=="" else clampf(f.elapsed/maxf(f.duration,0.001),0,1)
 	var strike = sin(progress*PI)
+	if f.attack!="" and move_data(f)[1].size()==1:
+		var peak: float = move_data(f)[1][0]
+		strike = smoothstep(0.0,peak,progress) if progress<=peak else 1.0-smoothstep(peak,1.0,progress)
 	var anim: String = move_data(f)[6] if f.attack!="" else ""
 	var crouch = 45.0 if f.duck else 0.0
 	var recoil = -24.0*float(f.stun)/maxf(0.01,f.stun_max) if f.stun>0 else 0.0
@@ -551,8 +611,8 @@ func draw_fighter(f: Dictionary):
 	var hip = Vector2(0,-91+crouch+s*2)
 	var shoulder = Vector2(7,-167+crouch+s*3)
 	var head = shoulder+Vector2(4,-30)
-	var backfoot = Vector2(-35+walk*29, -5)
-	var frontfoot = Vector2(40-walk*29,-5)
+	var backfoot = Vector2(-35+walk*29, -5-maxf(0.0,walk)*14.0)
+	var frontfoot = Vector2(40-walk*29,-5-maxf(0.0,-walk)*14.0)
 	var backknee = hip+Vector2(-27+walk*14,44-crouch*0.4)
 	var frontknee = hip+Vector2(35-walk*14,45-crouch*0.4)
 	var elbow = shoulder+Vector2(23,31)
@@ -600,7 +660,7 @@ func draw_fighter(f: Dictionary):
 				hand += Vector2(-4,-6)
 				hand2 += Vector2(-3,-7)
 		if f.attack!="":
-			var snap = pow(sin(progress*PI),0.65)
+			var snap = pow(clampf(strike,0.0,1.0),0.65)
 			var a = snap
 			match anim:
 				"chain","high_chain":
@@ -638,7 +698,7 @@ func draw_fighter(f: Dictionary):
 						level = maxf(level,40.0)
 					elif f.attack=="high":
 						level = minf(level,-85.0)
-					var chamber = sin(progress*PI)
+					var chamber = strike
 					var extension = pow(chamber,1.5)
 					frontknee = frontknee.lerp(hip+Vector2(49,level*0.55),chamber)
 					frontfoot = frontfoot.lerp(hip+Vector2(125 if anim!="lowkick" else 100,level),extension)
@@ -652,33 +712,72 @@ func draw_fighter(f: Dictionary):
 		if f.block and f.attack=="":
 			hand = shoulder+Vector2(25,-28)
 			hand2 = shoulder+Vector2(15,-13)
-	if f.hp<=0:
-		draw_set_transform(Vector2(f.x,f.y-16),-face*1.36,Vector2(face,1))
-	limb(hip+Vector2(-10,0),backknee,30,pants.darkened(0.15))
-	limb(backknee,backfoot,23,pants.darkened(0.15))
-	limb(backfoot,backfoot+Vector2(17,0),14,Color("#26292a"))
-	limb(shoulder+Vector2(-14,2),elbow2,23,cloth.darkened(0.18))
-	limb(elbow2,hand2,17,skin.darkened(0.12))
-	draw_circle(hand2,10,skin.darkened(0.12))
-	polygon([shoulder+Vector2(-29,-9),shoulder+Vector2(24,-9),hip+Vector2(24,5),hip+Vector2(-24,5)],Color("#222526"))
-	polygon([shoulder+Vector2(-25,-6),shoulder+Vector2(20,-6),hip+Vector2(20,2),hip+Vector2(-20,2)],cloth)
-	polygon([shoulder+Vector2(-19,-5),shoulder+Vector2(0,25),hip+Vector2(12,-5),hip+Vector2(-19,-5)],cloth.lightened(0.13))
-	draw_line(hip+Vector2(-23,-5),hip+Vector2(23,-5),Color("#2c2c2a"),8,true)
-	limb(hip+Vector2(10,0),frontknee,30,pants)
-	limb(frontknee,frontfoot,23,pants)
-	limb(frontfoot,frontfoot+Vector2(18,0),15,Color("#272929"))
-	limb(shoulder+Vector2(14,0),elbow,25,cloth)
-	limb(elbow,hand,18,skin)
-	draw_circle(hand,10,skin)
-	draw_circle(head,23,Color("#222526"))
-	draw_circle(head,21,skin)
-	polygon([head+Vector2(-22,-2),head+Vector2(-22,-20),head+Vector2(-8,-26),head+Vector2(16,-22),head+Vector2(23,-11),head+Vector2(8,-13),head+Vector2(-8,-5),head+Vector2(-17,9)],Color("#242625"))
-	draw_line(head+Vector2(7,-6),head+Vector2(18,-7),Color("#30251f"),3,true)
-	draw_circle(head+Vector2(15,-2),2.5,Color("#1d1b1b"))
-	draw_line(head+Vector2(11,10),head+Vector2(19,9),Color("#754535"),2,true)
+	# Blend pose across attack cancels rather than snapping back to idle.
+	var pose = [hip,shoulder,head,backfoot,frontfoot,backknee,frontknee,elbow,hand,elbow2,hand2]
+	var pose_key = "preview" if mode=="menu" else ("p1" if f==player else "p2")
+	var previous: Dictionary = pose_cache.get(pose_key,{})
+	var serial: int = f.attack_serial
+	if not previous.is_empty():
+		var old: Array = previous.pose
+		if previous.serial!=serial:
+			previous = {"serial":serial,"pose":old,"from":old}
+		if previous.has("from") and f.attack!="" and f.elapsed<0.075:
+			var blend = smoothstep(0.0,0.075,f.elapsed)
+			for i in range(pose.size()):
+				pose[i] = previous["from"][i].lerp(pose[i],blend)
+		else:
+			previous.erase("from")
+	previous["serial"] = serial
+	previous["pose"] = pose
+	pose_cache[pose_key] = previous
+	hip=pose[0]; shoulder=pose[1]; head=pose[2]; backfoot=pose[3]; frontfoot=pose[4]
+	backknee=pose[5]; frontknee=pose[6]; elbow=pose[7]; hand=pose[8]; elbow2=pose[9]; hand2=pose[10]
+	var size_scale = 1.18
+	var rotation = -face*1.36 if f.hp<=0 else 0.0
+	var base = Transform2D(rotation,Vector2(face*size_scale,size_scale),0.0,Vector2(f.x+recoil*face,f.y-(16 if f.hp<=0 else 0)))
+	var far_tint = Color(0.72,0.76,0.79)
+	var suit: Color = OUTFITS[f.outfit]
+	var skin_tint = Color("#ffd4ae") if f.outfit!=2 else Color("#cead8e")
+	var leg_tint = suit.darkened(0.20) if f.style==0 else Color("#5e6570") if f.style==3 else suit.darkened(0.45)
+	var torso_tint = suit
+	var far_shoulder = shoulder+Vector2(-16,4)
+	var near_shoulder = shoulder+Vector2(12,0)
+	var far_hip = hip+Vector2(-10,0)
+	var near_hip = hip+Vector2(10,0)
+	rig_segment(base,"thigh",far_hip,backknee,32,leg_tint*far_tint)
+	rig_segment(base,"shin",backknee,backfoot,24,leg_tint*far_tint)
+	rig_piece(base,"shoe",backfoot+Vector2(-11,-12),Vector2(35,20),far_tint)
+	rig_segment(base,"sleeve",far_shoulder,elbow2,25,torso_tint*far_tint)
+	rig_segment(base,"forearm",elbow2,hand2,19,skin_tint*far_tint)
+	rig_piece(base,"fist",hand2-Vector2(10,9),Vector2(23,19),skin_tint*far_tint)
+	rig_segment(base,"thigh",near_hip,frontknee,33,leg_tint)
+	rig_segment(base,"shin",frontknee,frontfoot,25,leg_tint)
+	rig_piece(base,"shoe",frontfoot+Vector2(-11,-12),Vector2(37,21),Color.WHITE)
+	# Garment art follows shoulder/hip orientation, not a flat rectangle.
+	var spine = hip-shoulder
+	var torso_transform = base*Transform2D(spine.angle()-PI/2.0,shoulder)
+	draw_set_transform_matrix(torso_transform)
+	var torso_asset = "jacket" if f.style==0 or f.style==3 else "gi"
+	draw_texture_rect(RIG[torso_asset],Rect2(-30,-10,63,spine.length()+24),false,torso_tint)
+	rig_piece(base,"neck",head+Vector2(-12,13),Vector2(26,25),skin_tint)
+	var head_asset: String = ["head_0","head_1","head_2","head_3"][f.outfit]
+	rig_piece(base,head_asset,head-Vector2(23,29),Vector2(51,58),skin_tint)
+	rig_segment(base,"sleeve",near_shoulder,elbow,27,torso_tint)
+	rig_segment(base,"forearm",elbow,hand,20,skin_tint)
+	rig_piece(base,"fist",hand-Vector2(10,9),Vector2(24,20),skin_tint)
+	draw_set_transform_matrix(base)
 	if f.armed:
 		draw_weapon(hand,int(f.weapon),strike,anim,progress,hand2)
 	draw_set_transform(Vector2.ZERO)
+
+func rig_segment(base: Transform2D, part: String, start: Vector2, end: Vector2, width: float, tint: Color):
+	var d = end-start
+	draw_set_transform_matrix(base*Transform2D(d.angle(),start))
+	draw_texture_rect(RIG[part],Rect2(-width*0.19,-width*0.5,d.length()+width*0.40,width),false,tint)
+
+func rig_piece(base: Transform2D, part: String, pos: Vector2, dimensions: Vector2, tint: Color):
+	draw_set_transform_matrix(base)
+	draw_texture_rect(RIG[part],Rect2(pos,dimensions),false,tint)
 
 func draw_weapon(hand: Vector2,weapon: int,strike: float,anim: String,progress: float,other_hand: Vector2):
 	var angle = -0.65
@@ -740,7 +839,12 @@ func _draw():
 	if player.counter_window>0 and player.attack=="":
 		centered(Vector2(640,152),"COUNTER READY",23,Color("#f5d58b"))
 	if combo_time>0 and combo>1:
-		centered(Vector2(640,191),str(combo)+" HIT COMBO",32,Color("#f5d58b"))
+		centered(Vector2(640,191),str(combo)+" HIT COMBO  /  "+str(roundi(damage_total))+" DMG",29,Color("#f5d58b"))
+	if training and not last_sequence.is_empty():
+		var keys = PackedStringArray()
+		for action in last_sequence:
+			keys.append(["T","G","B","Y","H","N"][ATTACKS.find(action)])
+		centered(Vector2(640,259),"HITS: "+" > ".join(keys),20,Color("#d8e2c7"))
 	if player.attack!="" and last_move!="":
 		centered(Vector2(640,230),last_move,24,Color("#f5d58b"))
 	for item in CONTROLS:
